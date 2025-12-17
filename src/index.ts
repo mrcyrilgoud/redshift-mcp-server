@@ -63,6 +63,28 @@ async function query(sql: string, params: any[] = []) {
     }
 }
 
+// Simple in-memory cache
+const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+
+interface CacheEntry {
+    timestamp: number;
+    data: any;
+}
+
+const schemaCache: CacheEntry = { timestamp: 0, data: null };
+const tableCache = new Map<string, CacheEntry>();
+
+function getCached<T>(entry: CacheEntry | undefined): T | null {
+    if (!entry || !entry.data) return null;
+    if (Date.now() - entry.timestamp > CACHE_TTL) return null;
+    return entry.data;
+}
+
+function setCached(entry: CacheEntry, data: any) {
+    entry.timestamp = Date.now();
+    entry.data = data;
+}
+
 // Resources
 
 // List Schemas (including external)
@@ -71,6 +93,16 @@ server.resource(
     "schema-list",
     "redshift://schemas",
     async (uri) => {
+        const cached = getCached<any[]>(schemaCache);
+        if (cached) {
+            return {
+                contents: [{
+                    uri: uri.href,
+                    text: JSON.stringify(cached, null, 2),
+                }],
+            };
+        }
+
         // Query SVV_ALL_SCHEMAS or SVV_EXTERNAL_SCHEMAS + standard
         // SVV_ALL_SCHEMAS is a union of all schemas.
         const sql = `
@@ -81,6 +113,7 @@ server.resource(
 
         try {
             const result = await query(sql);
+            setCached(schemaCache, result.rows);
             return {
                 contents: [{
                     uri: uri.href,
@@ -148,6 +181,19 @@ server.tool(
         schema: z.string().describe("The schema name to list tables from"),
     },
     async ({ schema }) => {
+        const cacheKey = schema;
+        const cachedEntry = tableCache.get(cacheKey);
+        const cached = getCached<any[]>(cachedEntry);
+
+        if (cached) {
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(cached, null, 2),
+                }],
+            };
+        }
+
         // SVV_ALL_TABLES includes everything
         const sql = `
       SELECT table_name, table_type
@@ -158,6 +204,7 @@ server.tool(
 
         try {
             const result = await query(sql, [schema]);
+            tableCache.set(cacheKey, { timestamp: Date.now(), data: result.rows });
             return {
                 content: [{
                     type: "text",
@@ -178,8 +225,10 @@ server.tool(
     "Execute a read-only SQL query on Redshift",
     {
         sql: z.string().describe("The SQL query to execute. MUST be a SELECT statement."),
+        limit: z.number().optional().default(100).describe("Max number of rows to return (default: 100)"),
+        offset: z.number().optional().default(0).describe("Number of rows to skip (default: 0)"),
     },
-    async ({ sql }) => {
+    async ({ sql, limit, offset }) => {
         const trimmedSql = sql.trim().toLowerCase();
         if (!trimmedSql.startsWith("select") && !trimmedSql.startsWith("with") && !trimmedSql.startsWith("explain")) {
             return {
@@ -189,7 +238,13 @@ server.tool(
         }
 
         try {
-            const result = await query(sql);
+            // Remove trailing semicolon if present to allow wrapping
+            let cleanSql = sql.trim();
+            if (cleanSql.endsWith(';')) cleanSql = cleanSql.slice(0, -1);
+
+            const paginatedSql = `SELECT * FROM (${cleanSql}) AS query_alias LIMIT $1 OFFSET $2`;
+            const result = await query(paginatedSql, [limit, offset]);
+
             return {
                 content: [{
                     type: "text",
@@ -201,6 +256,56 @@ server.tool(
                 content: [{ type: "text", text: `Error executing query: ${error.message}` }],
                 isError: true,
             };
+        }
+    }
+);
+
+server.tool(
+    "batch_execute_queries",
+    "Execute multiple SQL queries in a sequential transaction. If any query fails, the entire batch is rolled back.",
+    {
+        queries: z.array(z.string()).describe("Array of SQL queries to execute"),
+    },
+    async ({ queries }) => {
+        const client = await pool.connect();
+        const results = [];
+
+        try {
+            await client.query("BEGIN");
+
+            for (const sql of queries) {
+                // Safety check: simplistic check for obvious non-read/write intent if desired,
+                // but usually batch implies desire for write operations (INSERT/UPDATE).
+                // Allowing standard operations.
+
+                const result = await client.query(sql);
+                results.push({
+                    query: sql,
+                    status: "success",
+                    rowCount: result.rowCount,
+                    rows: result.rows
+                });
+            }
+
+            await client.query("COMMIT");
+
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(results, null, 2),
+                }],
+            };
+        } catch (error: any) {
+            await client.query("ROLLBACK");
+            return {
+                content: [{
+                    type: "text",
+                    text: `Batch transaction failed and rolled back. Error: ${error.message}`
+                }],
+                isError: true,
+            };
+        } finally {
+            client.release();
         }
     }
 );
