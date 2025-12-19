@@ -1,0 +1,19 @@
+{
+    "environments": {
+        "prod": {
+            "host": "prod-cluster.redshift.amazonaws.com",
+            "port": 5439,
+            "database": "prod_db",
+            "user": "admin",
+            "password": "prod_password"
+        },
+        "dev": {
+            "host": "dev-cluster.redshift.amazonaws.com",
+            "port": 5439,
+            "database": "dev_db",
+            "user": "dev_user",
+            "password": "dev_password"
+        }
+    },
+    "default": "dev"
+}
