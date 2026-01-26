@@ -34,13 +34,10 @@ class ConnectionManager {
     }
 
     private loadConfig() {
-        // 1. Try to load from redshift.config.json
-        try {
-            const configPath = path.resolve(process.cwd(), "redshift.config.json");
-            if (fs.existsSync(configPath)) {
-                const fileContent = fs.readFileSync(configPath, "utf8");
-                const jsonConfig = JSON.parse(fileContent) as MultiEnvConfig;
-
+        // 1. Try to load from REDSHIFT_CONFIG env var (Highest priority for explicit overrides)
+        if (process.env.REDSHIFT_CONFIG) {
+            try {
+                const jsonConfig = JSON.parse(process.env.REDSHIFT_CONFIG) as MultiEnvConfig;
                 if (jsonConfig.environments) {
                     for (const [name, config] of Object.entries(jsonConfig.environments)) {
                         this.configs.set(name, this.normalizeConfig(config));
@@ -49,13 +46,44 @@ class ConnectionManager {
                 if (jsonConfig.default) {
                     this.defaultEnv = jsonConfig.default;
                 }
-                console.error("Loaded configuration from redshift.config.json");
+                console.error("Loaded configuration from REDSHIFT_CONFIG environment variable");
+            } catch (error) {
+                console.error("Error parsing REDSHIFT_CONFIG environment variable", error);
             }
-        } catch (error) {
-            console.error("Error loading redshift.config.json, falling back to .env", error);
         }
 
-        // 2. Load from .env (as "default" or override if specific env vars exist)
+        // 2. Try to load from redshift.config.json
+        // We check process.cwd() first, then fallback to relative to the script location (e.g., ../redshift.config.json)
+        try {
+            const configPath = path.resolve(process.cwd(), "redshift.config.json");
+            let loaded = false;
+
+            if (fs.existsSync(configPath)) {
+                this.loadConfigFile(configPath);
+                loaded = true;
+            } else {
+                // Fallback: Check relative to script (dist/index.js -> .. -> redshift.config.json)
+                // In CJS, __dirname is available.
+                try {
+                    const relativePath = path.resolve(__dirname, "..", "redshift.config.json");
+                    if (fs.existsSync(relativePath)) {
+                        this.loadConfigFile(relativePath);
+                        loaded = true;
+                    }
+                } catch (e) {
+                    console.error("Error determining script path for config fallback:", e);
+                }
+            }
+
+            if (!loaded) {
+                console.error("redshift.config.json not found in CWD or project root.");
+            }
+
+        } catch (error) {
+            console.error("Error loading redshift.config.json", error);
+        }
+
+        // 3. Load from .env (as "default" or override if specific env vars exist)
         // Manually load .env to avoid 'dotenv' side effects
         this.loadEnvFile();
 
@@ -70,9 +98,6 @@ class ConnectionManager {
         if (envConfig.host && envConfig.database && envConfig.user) {
             // If .env config exists, it becomes the "default" if no other default was set 
             // OR it overrides the "default" entry if one existed but was incomplete.
-            // For simplicity, we'll treat it as a fallback "default" env if not already populated by config file,
-            // or we can add it as "legacy_env".
-            // Let's standardize: .env vars populate the "default" environment.
 
             const defaultConfig: RedshiftConfig = {
                 host: envConfig.host,
@@ -87,6 +112,28 @@ class ConnectionManager {
 
             // If we didn't have a default from JSON, or if we want .env to take precedence for 'default' key:
             this.configs.set("default", defaultConfig);
+        }
+    }
+
+    private loadConfigFile(filePath: string) {
+        try {
+            const fileContent = fs.readFileSync(filePath, "utf8");
+            const jsonConfig = JSON.parse(fileContent) as MultiEnvConfig;
+
+            if (jsonConfig.environments) {
+                for (const [name, config] of Object.entries(jsonConfig.environments)) {
+                    // Only set if not already set by env var
+                    if (!this.configs.has(name)) {
+                        this.configs.set(name, this.normalizeConfig(config));
+                    }
+                }
+            }
+            if (jsonConfig.default && !this.defaultEnv) {
+                this.defaultEnv = jsonConfig.default;
+            }
+            console.error(`Loaded configuration from ${filePath}`);
+        } catch (error) {
+            console.error(`Error parsing config file ${filePath}`, error);
         }
     }
 
@@ -374,9 +421,13 @@ server.tool(
         limit: z.number().optional().default(100).describe("Max rows (default: 100)"),
         offset: z.number().optional().default(0).describe("Offset (default: 0)"),
         environment: z.union([z.string(), z.array(z.string())]).optional().describe("Target environment(s). Pass a string for single env, or array for multiple."),
+        raw: z.boolean().optional().default(false).describe("Execute query raw, without pagination wrapper. (default: false)"),
     },
-    async ({ sql, limit, offset, environment }) => {
+    async ({ sql, limit, offset, environment, raw }) => {
         const trimmedSql = sql.trim().toLowerCase();
+        // Allow select/with/explain. If raw is true, user might want to run other things, 
+        // but let's stick to read-only semantics for safety unless we want to open it up.
+        // For now, keep the safety check.
         if (!trimmedSql.startsWith("select") && !trimmedSql.startsWith("with") && !trimmedSql.startsWith("explain")) {
             return {
                 content: [{ type: "text", text: "Error: Only SELECT/WITH/EXPLAIN queries are allowed." }],
@@ -387,6 +438,11 @@ server.tool(
         // Helper to run for one env
         const runForEnv = async (env: string) => {
             try {
+                if (raw) {
+                    const result = await query(sql, [], env);
+                    return { status: "success", rows: result.rows };
+                }
+
                 let cleanSql = sql.trim();
                 if (cleanSql.endsWith(';')) cleanSql = cleanSql.slice(0, -1);
                 const paginatedSql = `SELECT * FROM (${cleanSql}) AS query_alias LIMIT $1 OFFSET $2`;
@@ -440,27 +496,65 @@ server.tool(
     {
         queries: z.array(z.string()).describe("SQL queries to execute"),
         environment: z.string().optional().describe("Target environment"),
+        transaction: z.boolean().optional().default(true).describe("Run in a transaction (default: true). Ignored if parallel=true."),
+        parallel: z.boolean().optional().default(false).describe("Run queries in parallel (default: false). Implies transaction=false."),
     },
-    async ({ queries, environment }) => {
+    async ({ queries, environment, transaction = true, parallel = false }) => {
         const pool = connectionManager.getPool(environment);
-        const client = await pool.connect();
-        const results = [];
 
-        try {
-            await client.query("BEGIN");
-            for (const sql of queries) {
-                const result = await client.query(sql);
-                results.push({
+        if (parallel) {
+            try {
+                const promises = queries.map(sql => pool.query(sql).then(result => ({
                     query: sql,
                     status: "success",
                     rowCount: result.rowCount,
                     rows: result.rows
-                });
+                })).catch(error => ({
+                    query: sql,
+                    status: "error",
+                    error: error.message
+                })));
+
+                const results = await Promise.all(promises);
+                return { content: [{ type: "text", text: JSON.stringify(results, null, 2) }] };
+            } catch (error: any) {
+                // Should not happen with Promise.all and catch inside map, but just in case
+                return {
+                    content: [{ type: "text", text: `Parallel batch failed: ${error.message}` }],
+                    isError: true,
+                };
             }
-            await client.query("COMMIT");
+        }
+
+        // Sequential (Transaction or Non-Transaction)
+        const client = await pool.connect();
+        const results = [];
+
+        try {
+            if (transaction) await client.query("BEGIN");
+
+            for (const sql of queries) {
+                try {
+                    const result = await client.query(sql);
+                    results.push({
+                        query: sql,
+                        status: "success",
+                        rowCount: result.rowCount,
+                        rows: result.rows
+                    });
+                } catch (queryError: any) {
+                    if (transaction) throw queryError; // Fail transaction
+                    results.push({
+                        query: sql,
+                        status: "error",
+                        error: queryError.message
+                    });
+                }
+            }
+            if (transaction) await client.query("COMMIT");
             return { content: [{ type: "text", text: JSON.stringify(results, null, 2) }] };
         } catch (error: any) {
-            await client.query("ROLLBACK");
+            if (transaction) await client.query("ROLLBACK");
             return {
                 content: [{ type: "text", text: `Batch failed: ${error.message}` }],
                 isError: true,
